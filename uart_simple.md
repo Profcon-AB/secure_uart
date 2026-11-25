@@ -201,6 +201,10 @@ calls `uart_simple_slave_init(.., stored_epoch, fresh_key = 1, ..)`, and the
 master resets that slave's SEQ slot to 0. Reusing SEQ values is safe here
 because the key is new.
 
+The key itself is never pre-shared and never crosses the bus: it comes out of
+an authenticated ECDH agreement during the "Who wants `addr`?" exchange,
+gated by a push button on the slave. See [`commissioning.md`](commissioning.md).
+
 ---
 
 ## 5. API
@@ -338,4 +342,5 @@ Frames for other addresses return `UART_SIMPLE_ERR_ADDR` before any crypto runs.
 
 - Porting the slave side from Mbed TLS to the MSPM0 AESADV and keystore.
 - Bump rate limiting and the policy in 4.6 (application responsibility).
-- Commissioning (ECDH key agreement during the "Who wants 00:01?" exchange).
+- Commissioning — see [`commissioning.md`](commissioning.md) §6: none of
+  that design is coded yet either.
