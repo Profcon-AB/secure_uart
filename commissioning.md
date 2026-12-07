@@ -314,9 +314,10 @@ needs these certs to actually be X.509.
   see secure_uart frames as noise and SIOX polling pauses meanwhile. Fine
   for trying it out, not a migration plan.
 - uart_simple for anything but damper/alarm points: midismoke's DAPDEF
-  handling is the only cyclic user (§7); EEPROM upkeep of a secure module
-  (watchdog, exercise interval) and SC3's damper-fail reason have no
-  secure_uart channel yet.
+  handling is the only cyclic user (§7). Its EEPROM upkeep of a secure
+  module (watchdog, exercise interval) and SC3's damper-fail reason go
+  as REQUESTs through claudius's SIOX route (SECURE_UART_SIOX_ROUTE);
+  without that route a secure module gets none of them.
 - Slave firmware (MSPM0): the library's slave state machine is done and
   tested, but the button input, debounce and LED driver are hardware's, as
   is slave identity provisioning.
@@ -394,11 +395,16 @@ on in debug builds):
 - **Tests**: `apps/claudius/tests/secure_uart` (native_sim ztest, part of
   `./build.sh test`).
 
-Trying it on a unit with the dev PKI:
+Trying it on a unit with the dev PKI. The master's slot 0 key comes from
+the CSR that SIOXNET function 60 returns (no shell in release builds), here
+with pysiox over TLS after authenticating:
 
 ```
+python3 -c 'from pysiox.pysiox import SioxNetAuto; \
+    print(SioxNetAuto("<ip>", <port>, password="<security code>", ca_certs="<ca.pem>").get_csr(), end="")' \
+    > master.csr
 tools/suart_pki.py issue tools/dev_pki --role master --serial 4d000000000000aa \
-    --pub <64-byte slot 0 public key, hex> -o master_chain.bin
+    --csr master.csr -o master_chain.bin
 apps/claudius/scripts/otp_blob.py suart tools/dev_pki/root_pub.bin master_chain.bin suart.bin
 STM32_Programmer_CLI -c port=SWD -w suart.bin 0x081E8000 --skipErase
 ```

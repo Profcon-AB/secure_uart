@@ -8,10 +8,15 @@ never be used for real units.
     suart_pki.py init DIR [--site-serial HEX16]
         root.pem, root_pub.bin (64 B X|Y), site.pem, site.cert (106 B, by root)
     suart_pki.py issue DIR --role master|slave --serial HEX16 \
-                       (--pub HEX128 | --key PEM | --new-key PEM) -o CHAIN.bin
+                       (--csr CSR | --pub HEX128 | --key PEM | --new-key PEM) \
+                       -o CHAIN.bin
         device cert by the site CA + the site's cert: a 212-byte chain.
-        --pub takes the 64-byte X|Y public key, e.g. the ATECC608 slot 0 key
-        ("ecc608" shell); --new-key generates and writes a new private key.
+        --csr takes a PKCS#10 request (PEM or DER) and certifies its key once
+        its self-signature verifies: for a claudius master, the CSR SIOXNET
+        function 60 returns for the ATECC608 slot 0 key (pysiox
+        SioxNetAuto.get_csr(), full access), so no shell is needed.
+        --pub takes the 64-byte X|Y public key as is (no proof the holder has
+        the private key); --new-key generates and writes a new private key.
     suart_pki.py fixture DIR OUT.c
         C fixture for SECURE_UART_SIM_SLAVE / native_sim: root public key, a
         slave key + chain and a master key + chain (issued here if missing)
@@ -89,8 +94,29 @@ def issue_chain(d, role, serial, pub):
     return cert(site, serial, role, pub) + site_cert
 
 
+def csr_pub(path):
+    from cryptography import x509
+
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        csr = (x509.load_pem_x509_csr(data) if b"-----BEGIN" in data
+               else x509.load_der_x509_csr(data))
+    except ValueError as e:
+        sys.exit(f"{path}: not a CSR: {e}")
+    if not csr.is_signature_valid:
+        sys.exit(f"{path}: CSR signature doesn't verify")
+    pub = csr.public_key()
+    if not isinstance(pub, ec.EllipticCurvePublicKey) or pub.curve.name != CURVE.name:
+        sys.exit(f"{path}: CSR key is not P-256")
+    print(f"CSR {csr.subject.rfc4514_string()}: key {raw_xy(pub).hex()}")
+    return pub
+
+
 def cmd_issue(a):
-    if a.pub:
+    if a.csr:
+        pub = csr_pub(a.csr)
+    elif a.pub:
         xy = bytes.fromhex(a.pub)
         if len(xy) != 64:
             sys.exit("--pub must be 64 bytes X|Y")
@@ -154,6 +180,7 @@ def main():
     ps.add_argument("--role", choices=["master", "slave"], required=True)
     ps.add_argument("--serial", required=True)
     g = ps.add_mutually_exclusive_group(required=True)
+    g.add_argument("--csr")
     g.add_argument("--pub")
     g.add_argument("--key")
     g.add_argument("--new-key")
