@@ -379,7 +379,13 @@ on in debug builds):
   the ACK confirms it; otherwise the module is silent (a silent alarm
   point is fire, as on SIOX). A slave that answers READ but refuses the
   CMD gets an ANNOUNCE, then an epoch bump (§4.6 of `uart_simple.md`, at
-  most every `CONFIG_SECURE_UART_BUMP_MIN_S`).
+  most every `CONFIG_SECURE_UART_BUMP_MIN_S` for the bus). The first bump
+  of a run of failures comes at once and fixes a rebooted slave; one that
+  still refuses gets logged once ("recommission it") and further bumps
+  only after a growing gap (`CONFIG_SECURE_UART_BUMP_RETRY_S`, doubled up
+  to `CONFIG_SECURE_UART_BUMP_RETRY_MAX_S`, 10 min to 24 h), which brings
+  it back if its fault clears (the master's SEQ has run past its window by
+  then) at about one counter step a day if it never does.
 - **State**: per-slave key records (serial, epoch, key) in the kv store,
   RAM without one; the serial block list (device or sub-CA serials) in the
   kv store; the uart_simple SEQ table in backup SRAM; a commissioning
