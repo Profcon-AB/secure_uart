@@ -14,8 +14,8 @@ CPPFLAGS += -I$(MBEDTLS_DIR)/include
 LDFLAGS  += -L$(MBEDTLS_DIR)/lib -Wl,-rpath,$(MBEDTLS_DIR)/lib
 endif
 
-LIB_OBJS := uart_frame.o uart_dfu.o uart_simple.o
-TARGETS  := example dfu_example simple_example
+LIB_OBJS := uart_frame.o uart_dfu.o uart_simple.o suart_cert.o suart_commission.o suart_crypto_psa.o
+TARGETS  := example dfu_example simple_example commission_example
 OBJS     := $(LIB_OBJS) $(TARGETS:=.o)
 DEPS     := $(OBJS:.o=.d)
 
@@ -32,6 +32,9 @@ dfu_example: dfu_example.o $(LIB_OBJS)
 simple_example: simple_example.o $(LIB_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+commission_example: commission_example.o $(LIB_OBJS)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
 %.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
@@ -42,6 +45,7 @@ test: $(TARGETS)
 	./example
 	./dfu_example
 	./simple_example
+	./commission_example
 
 clean:
 	rm -f $(TARGETS) $(OBJS) $(DEPS)

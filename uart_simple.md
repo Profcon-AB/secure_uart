@@ -53,9 +53,23 @@ CTRL = TYPE (bits 7..6) | LEN (bits 5..0)      LEN = body length, max 63
 |---|---|---|---|
 | 0 | READ | empty | CRC-16 |
 | 0 | ANNOUNCE | `EPOCH (4, LE) \| SEQ (4, LE)` | 4-byte tag |
+| 0 | REQUEST | `EPOCH (4, LE) \| SEQ (4, LE) \| OP (1) \| encrypted ARGS`, 9..63 B | 4-byte tag |
 | 1 | STATUS | status bytes (plaintext) | CRC-16 |
 | 2 | CMD | encrypted command | 4-byte tag |
 | 3 | ACK | encrypted result (1 byte) | 4-byte tag |
+| 3 | REPLY | encrypted reply data, 0..63 B | 4-byte tag |
+| 0 | commissioning (to `0xFF` only) | `MSG_TYPE \| FRAG_IDX \| FRAG_TOTAL \| chunk`, 3..63 B | CRC-16 |
+| 3 | COMMIT_ACK / COMMIT_CONFIRM | empty | 4-byte tag |
+
+REQUEST and REPLY carry the SIOX enquiry and parameter reads and writes
+(§4.8). The last two rows
+belong to commissioning ([`commissioning.md`](commissioning.md) §4).
+`0xFF` (`UART_SIMPLE_ADDR_BROADCAST`) is never a slave address, so a READ or
+ANNOUNCE never shares a frame shape with them, and an empty-body ACK is never
+accepted as a command ACK (which always has a 1-byte body). A READ-type frame
+to a slave is told apart by its body length: 0 READ, 8 ANNOUNCE, 9 or more
+REQUEST. A REPLY may have the shape of an ACK or a COMMIT frame, but its own
+nonce TYPE means it never verifies as one, nor they as it.
 
 - `SOF = 0x7E`.
 - CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `ADDR | CTRL | BODY`, sent big-endian.
@@ -87,11 +101,22 @@ Nonce (13 B) = TYPE | ADDR | EPOCH (4, LE) | SEQ (4, LE) | 00 00 00
 CMD AAD      = ADDR | CTRL | len(s) | s
 ACK AAD      = ADDR | CTRL | len(s) | s | len(c) | c
 ANNOUNCE AAD = ADDR | CTRL | EPOCH | SEQ        (no ciphertext, tag only)
+REQUEST AAD  = ADDR | CTRL | EPOCH | SEQ | OP      (ARGS encrypted)
+REPLY AAD    = ADDR | CTRL | OP
 ```
 
 - The nonce TYPE for ANNOUNCE is 4 (not a CTRL type), so it can never collide
   with a CMD or ACK nonce.
 - CMD and ACK share `(EPOCH, SEQ)` but differ in TYPE.
+- REQUEST and REPLY use nonce TYPEs 7 and 8 at the REQUEST's own
+  `(EPOCH, SEQ)`, which it takes from the same per-slave counter as a CMD:
+  no nonce is ever shared with a CMD, ACK or ANNOUNCE.
+- COMMIT_ACK and COMMIT_CONFIRM (commissioning) use nonce TYPEs 5 and 6 at
+  `(EPOCH, 0)` and `(EPOCH, 1)`, AAD `ADDR | CTRL`: they share the new key
+  with the CMD/ACK that follow, but never a nonce.
+- The code uses the PSA Crypto API (`psa_aead_encrypt`/`psa_aead_decrypt`,
+  `PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_CCM, 4)`): Mbed TLS 3.6 on a host,
+  TF-PSA-Crypto (Mbed TLS 4) in Zephyr. Call `psa_crypto_init()` first.
 - **Status is not confidential.** It travels in plaintext; integrity and
   freshness are still guaranteed. Commands and ACK results are encrypted.
 
@@ -196,14 +221,66 @@ The master cannot distinguish the last two cases; this order handles both.
 
 ### 4.7 Commissioning
 
-When a slave gets a new key, the master gives it the current epoch, the slave
-calls `uart_simple_slave_init(.., stored_epoch, fresh_key = 1, ..)`, and the
-master resets that slave's SEQ slot to 0. Reusing SEQ values is safe here
-because the key is new.
+When a slave gets a new key, the master gives it the current epoch (in
+HELLO), the slave calls `uart_simple_slave_init(.., stored_epoch, fresh_key =
+1, ..)`, and the master resets that slave's SEQ slot to 0
+(`uart_simple_master_reset_seq()`). Reusing SEQ values is safe here because
+the key is new.
 
 The key itself is never pre-shared and never crosses the bus: it comes out of
 an authenticated ECDH agreement during the "Who wants `addr`?" exchange,
 gated by a push button on the slave. See [`commissioning.md`](commissioning.md).
+
+### 4.8 REQUEST (SIOX enquiry and parameters)
+
+Everything the master asks of a slave outside the READ/CMD cycle: the SIOX
+enquiry (module type, version) and RAM and EEPROM parameter reads and
+writes. Each is one authenticated request and its reply:
+
+```
+M → S   REQUEST | EPOCH | SEQ | OP | ARGS | TAG     (16 B + ARGS)
+S → M   REPLY   | DATA | TAG                        (7 B + DATA)
+```
+
+| OP | | ARGS | DATA |
+|---|---|---|---|
+| 0 | ENQUIRY | – | identification text, one line |
+| 1 | ENQUIRY_EXT | – | 3 NUL separated lines |
+| 2 | RAM_READ | `PARAM (2) \| COUNT (1)` | `RESULT \| COUNT × VALUE (2)` |
+| 3 | EEPROM_READ | `PARAM (2) \| COUNT (1)` | `RESULT \| COUNT × VALUE (2)` |
+| 4 | RAM_WRITE | `PARAM (2) \| VALUE (2)` | `RESULT` |
+| 5 | EEPROM_WRITE | `PARAM (2) \| VALUE (2)` | `RESULT` |
+
+- Parameter numbers and values are little-endian. COUNT is 1..31, so the
+  values fit one frame. EEPROM_WRITE writes the EEPROM parameter and its RAM
+  copy, as a SIOX memory write does.
+- RESULT: `0 OK` (values follow, for a read), `1 REFUSED` (no such
+  parameter, or not writable), `2 UNSUPPORTED` (unknown OP or bad ARGS).
+  The library only carries OP, ARGS and DATA; their meaning is the slave
+  application's.
+- OP travels in the clear (AAD); ARGS, DATA and the result are encrypted
+  and authenticated. A value written is not visible on the bus.
+- The REQUEST takes a fresh SEQ (`next_seq()`, persistent first) and names
+  its `(EPOCH, SEQ)`. The slave accepts it under exactly the CMD rules
+  (§4.3): `(E, last_seq+1 … last_seq+W)` if its SEQ state is valid, or
+  `(E+k, 1 … W)` for `k = 1 … LOOKAHEAD`, persisting a new epoch first. It
+  checks the window before the tag, so it needs one decryption, not a search.
+- An accepted REQUEST consumes its SEQ like a CMD: replayed, it is refused
+  (a write can't be repeated by someone else), and the slave sends exactly
+  one REPLY per `(EPOCH, SEQ)`. The CMD of the next cycle continues from
+  there.
+- Writes are not bound to the status snapshot, unlike a CMD: they don't
+  depend on the slave's status. A lost REPLY leaves it open whether a write
+  happened, as a lost ACK does; the master never resends with the same SEQ,
+  a new REQUEST writes again.
+- **At most 63 bytes** of DATA: the slave cuts a longer enquiry text. A SIOX
+  extended enquiry can be up to 81 bytes, so its last line may be cut.
+- A slave that refuses (rebooted, or more than LOOKAHEAD epochs behind)
+  sends nothing, as for a CMD. REQUEST has no recovery of its own: the
+  READ/CMD cycle's (§4.6) brings the slave back, after which the REQUEST
+  is accepted.
+- No READ is needed before it and it leaves the snapshot alone: a REQUEST
+  between two cycles changes nothing about them.
 
 ---
 
@@ -225,6 +302,10 @@ uart_simple_master_handle_status(&m, rx, rx_len);    /* m.status = PROVISIONAL *
 uart_simple_master_build_cmd(&m, cmd, cmd_len, buf, &len);
 uart_simple_master_handle_ack(&m, rx, rx_len, &result);
 /* UART_SIMPLE_OK: m.status is now CONFIRMED -> fold into M_STATE */
+
+/* Enquiry or parameters, between cycles */
+uart_simple_master_build_request(&m, UART_SIMPLE_OP_RAM_READ, args, 3, buf, &len);
+uart_simple_master_handle_reply(&m, rx, rx_len, data, &data_len);
 ```
 
 Hardware hooks (`uart_simple_counter_ops_t`): `read(user, &value)` and
@@ -243,6 +324,12 @@ st = uart_simple_slave_handle_cmd(&s, rx, rx_len, cur_status, cur_len, cmd, &cmd
 if (st == UART_SIMPLE_OK)         { execute(cmd); build_ack(&s, UART_SIMPLE_RES_EXECUTED, ..); }
 else if (st == UART_SIMPLE_ERR_STALE) {          build_ack(&s, UART_SIMPLE_RES_STALE, ..); }
 else                              { /* drop silently, send nothing */ }
+
+/* REQUEST (uart_simple_frame_is_request(), before the READ dispatch) */
+if (uart_simple_slave_handle_request(&s, rx, rx_len, &op, args, &args_len) == UART_SIMPLE_OK) {
+    data_len = do_request(op, args, args_len, data);    /* application */
+    uart_simple_slave_build_reply(&s, data, data_len, tx, &tx_len);
+}
 ```
 
 Dispatch helpers: `uart_simple_frame_type()`, `uart_simple_frame_addr()`.
@@ -265,6 +352,10 @@ Frames for other addresses return `UART_SIMPLE_ERR_ADDR` before any crypto runs.
 - Compared with a tag on every frame (CRC-16 replaced by a 4-byte tag on all
   four frames), this saves 4 bytes per RMW cycle.
 - An ANNOUNCE (15 B) replaces a READ (5 B) only for slaves that are far behind.
+- A REQUEST with its REPLY is 23 B plus ARGS and DATA, outside the RMW
+  cycle: an enquiry up to 86 B, a 1-parameter read 28 B, a write 28 B. In
+  claudius only when something asks (discovery, the display, Modbus,
+  SIOXNET), not every scan.
 
 ---
 
@@ -276,14 +367,14 @@ Frames for other addresses return `UART_SIMPLE_ERR_ADDR` before any crypto runs.
 |---|---|
 | Per-slave SEQ table | Backup SRAM (VBAT domain). Configure tamper detection to erase it; recovery then follows 4.1. |
 | EPOCH | ATECC608 monotonic counter |
-| AES-CCM | Mbed TLS in software (the H747 has no CRYP/HASH peripheral; the H757 does). Far faster than the bus requires. |
+| AES-CCM | PSA (TF-PSA-Crypto) in software (the H747 has no CRYP/HASH peripheral; the H757 does). Far faster than the bus requires. |
 | Per-slave keys at rest | Encrypted in STM32 flash with a key held in the ATECC608; RDP level 2 and write-protected bootloader |
 
 ### Slave: MSPM0G1519
 
 | Need | Where |
 |---|---|
-| AES-CCM | AESADV accelerator (CCM supported, 4-byte tags). Replace the Mbed TLS calls in `ccm_seal` / `ccm_open` and the CMD candidate loop. |
+| AES-CCM | AESADV accelerator (CCM supported, 4-byte tags). Replace the PSA calls in `ccm_seal` / `ccm_open_id` (or give PSA an AESADV driver). |
 | Slave key | Firewall-protected data flash, loaded into the keystore by the customer secure code (CSC) at boot |
 | EPOCH | Data flash (persist callback). Written only when the epoch changes. |
 | Debug | Lock SWD in NONMAIN for production (an invalid NONMAIN configuration can brick the device) |
@@ -292,7 +383,9 @@ Frames for other addresses return `UART_SIMPLE_ERR_ADDR` before any crypto runs.
 
 ## 8. Test coverage (`simple_example.c`)
 
-`make test` runs it. All checks pass.
+`make test` runs it, with `commission_example.c` (commissioning.md §7). All
+checks pass. Without a system-wide Mbed TLS, build one (e.g. Zephyr's
+`modules/crypto/mbedtls-3.6` with CMake) and pass `MBEDTLS_DIR`.
 
 | Scenario | Expected result |
 |---|---|
@@ -310,8 +403,20 @@ Frames for other addresses return `UART_SIMPLE_ERR_ADDR` before any crypto runs.
 | **Slave reboot** | Current epoch refused; pre-reboot CMD can't be replayed; ANNOUNCE for current epoch refused; works after a bump |
 | Slave 3 epochs behind | Plain CMD rejected; ANNOUNCE + CMD accepted |
 | Replayed or tampered ANNOUNCE | Rejected |
+| Enquiry REQUEST, basic and extended | Reply verified, text intact (NULs kept), one SEQ each |
+| Enquiry text over 63 bytes | Cut to one frame by the slave |
+| CMD after REQUESTs | Accepted: same SEQ space |
+| Replayed REQUEST | Refused, no reply |
+| REQUEST with altered OP or SEQ | Rejected |
+| Forged REPLY | Rejected; the genuine one still accepted, once |
+| REQUEST given to the READ handler | Refused |
+| RAM / EEPROM write, read of 1, 3, 31 | Written, read back; 31 values fill one frame |
+| Write to a parameter the slave hasn't / unknown OP | REFUSED / UNSUPPORTED |
+| Value in a write | Not in the clear on the wire |
+| Tampered ARGS | Rejected, not written |
+| REQUEST after slave reboot | Refused in the current epoch; answered after a bump |
 | Slave flash write fails | Command not executed; recovers once flash works |
-| **Global invariant** | No `(EPOCH, SEQ)` ever reused by the master |
+| **Global invariant** | No `(EPOCH, SEQ)` ever reused by the master (CMD and REQUEST) |
 
 ---
 
@@ -340,7 +445,7 @@ Frames for other addresses return `UART_SIMPLE_ERR_ADDR` before any crypto runs.
 
 ## 10. Not implemented
 
-- Porting the slave side from Mbed TLS to the MSPM0 AESADV and keystore.
+- Porting the slave side from PSA/Mbed TLS to the MSPM0 AESADV and keystore.
 - Bump rate limiting and the policy in 4.6 (application responsibility).
-- Commissioning — see [`commissioning.md`](commissioning.md) §6: none of
-  that design is coded yet either.
+- Commissioning: done (library + claudius master), with the gaps listed in
+  [`commissioning.md`](commissioning.md) §6.

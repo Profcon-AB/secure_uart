@@ -27,8 +27,10 @@ curve as everything else in this design, chosen over P-384 for three
 reasons:
 
 - **The ATECC608's ECC engine is fixed to P-256.** With a P-256 root, every
-  signature check in the whole chain — root→sub-CA and sub-CA→device — runs
-  on hardware `Verify`. A P-384 root would force a bespoke, rarely-exercised
+  signature check in the whole chain — root→sub-CA and sub-CA→device — can
+  run on hardware `Verify`. (The claudius master verifies in software after
+  all, §7: the chip's Verify would overwrite the ephemeral key it holds in
+  TempKey.) A P-384 root would force a bespoke, rarely-exercised
   software ECDSA-P384 verify onto the slave specifically, the one device in
   the system with no secure element at all and the least-audited crypto
   surface — that extra code path is a more realistic risk than the curve
@@ -63,9 +65,9 @@ signed by the site's sub CA, plus that sub CA's cert signed by the root.
 
 | | Master | Slave |
 |---|---|---|
-| Identity keypair | P-256, generated inside the ATECC608 (`GenKey`); private key never leaves the chip | P-256, generated off-device at programming time; private key written to the same firewalled data flash as the AES key (`uart_simple.md` §7) |
+| Identity keypair | P-256, generated inside the ATECC608 (`GenKey`); private key never leaves the chip. claudius uses the device key, slot 0 (`CONFIG_SECURE_UART_IDENTITY_SLOT`) | P-256, generated off-device at programming time; private key written to the same firewalled data flash as the AES key (`uart_simple.md` §7) |
 | Certificate | `serial \| role \| pubkey \| signature`, same format and same size whether it's a device cert (signed by that site's sub CA) or a sub-CA cert (signed by the root) — both P-256 | same format, `role = slave` |
-| Root CA public key | Locked ATECC608 data zone — a P-256 point, usable directly by the chip's own `Verify` command | Flash, loaded by the CSC like the AES key is today |
+| Root CA public key | Write-once `otp_partition` (write-protected flash sector), next to the master's own chain (§7) | Flash, loaded by the CSC like the AES key is today |
 
 Root CA keypair (not held by either device): P-256, generated inside and
 never exported from the YubiHSM 2.
@@ -150,12 +152,21 @@ ARMED → T_max elapses (e.g. 2 min: stuck button or failed exchange) → ABORT
 Ephemeral keys do the ECDH (forward secrecy); static identity keys only sign.
 
 ```
-M → S   HELLO           | nonce_M | em_pub | addr (proposed) | M_chain
-S → M   RESPONSE        | nonce_S | es_pub | S_chain | Sig_S(em_pub|es_pub|nonce_M|nonce_S|addr)
-M → S   CONFIRM         | Sig_M(em_pub|es_pub|nonce_M|nonce_S|addr)
-S → M   COMMIT_ACK                          4-byte CCM tag under K_slave, (EPOCH, SEQ=0)
-M → S   COMMIT_CONFIRM                      4-byte CCM tag under K_slave, (EPOCH, SEQ=1)
+M → S   HELLO           | nonce_M | em_pub | addr (proposed) | epoch | M_chain
+S → M   RESPONSE        | nonce_S | es_pub | S_chain | Sig_S(T_S)
+M → S   CONFIRM         | Sig_M(T_M)
+S → M   COMMIT_ACK                          4-byte CCM tag under K_slave, nonce TYPE 5, (EPOCH, SEQ=0)
+M → S   COMMIT_CONFIRM                      4-byte CCM tag under K_slave, nonce TYPE 6, (EPOCH, SEQ=1)
+
+T_X = SHA-256(role_X | em_pub | es_pub | nonce_M | nonce_S | addr | epoch LE)
+      role_S = 3 (slave), role_M = 2 (master): the cert role bytes
 ```
+
+`epoch` is the master's current uart_simple EPOCH (4 bytes, LE): the slave
+needs it for COMMIT_ACK and to start uart_simple in (§4.7), and it is bound
+into both signatures like `addr`. The role byte keeps a signature of one
+side from ever being valid as the other side's, even with the keys mixed up.
+Signatures are ECDSA-P256 over the SHA-256 hash, the same as on the certs.
 
 `S_chain` / `M_chain` are each the 2-cert chain from §1: the device's own
 cert plus its site's sub-CA cert. `M_chain` moved into `HELLO` rather than
@@ -168,9 +179,11 @@ cert plus its site's sub-CA cert. `M_chain` moved into `HELLO` rather than
    a chain that verifies is worth spending an ECDH and a static-key
    signature on.
 2. Slave computes `Z = ECDH(es_priv, em_pub)`, signs the transcript —
-   including the proposed `addr` — with its **static** identity key, and
-   sends `S_chain`. Binding `addr` into the signature stops a relay from
-   reusing a legitimate slave's agreement for a different address.
+   including the proposed `addr` and the `epoch` — with its **static**
+   identity key, and sends `S_chain`. Binding `addr` into the signature stops
+   a relay from reusing a legitimate slave's agreement for a different
+   address. (The slave derives `K_slave` right away and drops `Z` and
+   `es_priv` before sending; nothing it does later needs them.)
 3. Master verifies `S_chain` the same way (root → that site's sub CA → the
    slave's device cert), then checks the device serial against the
    allow-list, then verifies `Sig_S`, then computes
@@ -192,6 +205,22 @@ cert plus its site's sub-CA cert. `M_chain` moved into `HELLO` rather than
    `uart_simple_slave_init(.., fresh_key = 1, ..)`, and only now lights the
    solid "success" LED. The technician releases the button.
 
+Retransmission (nothing is persisted before step 7, so all of it is safe):
+
+- Fragments that don't arrive complete and in order are dropped; the master
+  resends HELLO after a timeout. A slave answers every complete HELLO with a
+  fresh RESPONSE (new `es`, `nonce_S`), discarding the previous attempt.
+- A rejected RESPONSE (bad chain, blocked serial, bad `Sig_S`) leaves the
+  master waiting for a good one, so a forged one can't end a genuine
+  exchange; a blocked serial ends it, since that slave would only answer the
+  same way again.
+- A lost COMMIT_ACK: the master resends CONFIRM; a slave already waiting for
+  COMMIT_CONFIRM checks it again and repeats the same COMMIT_ACK (same key,
+  nonce and AAD, so the same frame).
+- A master that already committed answers a repeated COMMIT_ACK with the
+  same COMMIT_CONFIRM. Nothing makes the slave repeat COMMIT_ACK by itself,
+  though: see §5 for a lost COMMIT_CONFIRM.
+
 `COMMIT_CONFIRM` is what makes "the unit reports success" trustworthy: the
 slave never claims success from its own view of the handshake alone, only
 after the master has verified `COMMIT_ACK` and durably committed its side
@@ -209,8 +238,8 @@ That's what distinguishes it from a unicast READ/ANNOUNCE on the same TYPE
 to MAC these frames; integrity of the exchange comes from the embedded
 signatures, not the trailer.
 
-`CONFIRM` is the one message small enough to fit one frame; `HELLO` and
-`RESPONSE` now both carry a cert chain and need to be fragmented:
+All three messages are fragmented the same way (`CONFIRM` too: 64 bytes
+plus the 3-byte fragment header is over the 63-byte body limit):
 
 ```
 body = MSG_TYPE(1) | FRAG_IDX(1) | FRAG_TOTAL(1) | chunk (<= 60 B)
@@ -218,11 +247,17 @@ body = MSG_TYPE(1) | FRAG_IDX(1) | FRAG_TOTAL(1) | chunk (<= 60 B)
 
 | Message | Payload | Bytes | Frames (60 B/chunk) |
 |---|---|---|---|
-| HELLO | `nonce_M(8) \| em_pub(33) \| addr(1) \| M_chain(212)` | 254 | 5 |
+| HELLO | `nonce_M(8) \| em_pub(33) \| addr(1) \| epoch(4) \| M_chain(212)` | 258 | 5 |
 | RESPONSE | `nonce_S(8) \| es_pub(33) \| S_chain(212) \| Sig_S(64)` | 317 | 6 |
-| CONFIRM | `Sig_M(64)` | 64 | 1 |
-| COMMIT_ACK | existing ACK shape, empty body + 4-byte tag | 0 | 1 |
-| COMMIT_CONFIRM | existing ACK shape, empty body + 4-byte tag | 0 | 1 |
+| CONFIRM | `Sig_M(64)` | 64 | 2 |
+| COMMIT_ACK | ACK type to `addr`, empty body + 4-byte tag | 0 | 1 |
+| COMMIT_CONFIRM | ACK type to `addr`, empty body + 4-byte tag | 0 | 1 |
+
+`MSG_TYPE`: 1 HELLO, 2 RESPONSE, 3 CONFIRM. COMMIT_ACK/COMMIT_CONFIRM are
+unicast (`SOF | addr | CTRL(ACK, 0) | tag`, AAD `addr | CTRL`); a command ACK
+always has a 1-byte body, so neither side can mistake one for the other, and
+their nonce TYPEs (5, 6) keep them apart from CMD/ACK/ANNOUNCE under the
+same key (`uart_simple.md` §3).
 
 Cert field layout is in §1. A chain (`S_chain`/`M_chain`) is the device
 cert followed by its sub-CA cert, `106 + 106 = 212 B`. The receiver buffers
@@ -258,13 +293,125 @@ needs these certs to actually be X.509.
 - **One-armed-slave-at-a-time is a procedural rule**, not something the
   protocol enforces; violating it fails safely (collision -> retry) rather
   than committing wrong state.
+- **A lost COMMIT_CONFIRM** leaves the master committed and the slave not:
+  the slave keeps blinking until `T_max` or release and never shows
+  success. The technician commissions it again, which replaces the master's
+  key for that address. The master can't tell this case from success.
+- **Master ephemeral key in ATECC608 TempKey** (§7): another user of the chip
+  that loads a Nonce between HELLO and RESPONSE (a TLS signature, say)
+  replaces it. The ECDH then fails and the attempt is aborted; commissioning
+  again works.
+- **Slave keys at rest on the master are not encrypted yet** (kv store, §7);
+  `uart_simple.md` §7 wants them encrypted under a key in the ATECC608.
 - **Button debounce/hold pattern is a hardware decision** (e.g. a 2 s hold
   vs. a double-press) — picked to avoid EMI or an accidental bump opening a
   commissioning window on a deployed slave; not fixed in this design.
 
 ## 6. Not implemented
 
-- The minimal cert encode/decode and fragmentation/reassembly helpers.
-- The `uart_simple_master_commission_*` / `uart_simple_slave_commission_*`
-  API.
-- The push-button debounce/LED state machine.
+- Sharing the bus with SIOX for real: claudius runs secure_uart on the SIOX
+  UART by holding the SIOX bus for each exchange (§7), so SIOX stations
+  see secure_uart frames as noise and SIOX polling pauses meanwhile. Fine
+  for trying it out, not a migration plan.
+- uart_simple for anything but damper/alarm points: midismoke's DAPDEF
+  handling is the only cyclic user (§7); EEPROM upkeep of a secure module
+  (watchdog, exercise interval) and SC3's damper-fail reason have no
+  secure_uart channel yet.
+- Slave firmware (MSPM0): the library's slave state machine is done and
+  tested, but the button input, debounce and LED driver are hardware's, as
+  is slave identity provisioning.
+- Encrypting the per-slave keys at rest on the master.
+- Production PKI tooling (YubiHSM root, ATECC608 sub CA on the signing
+  fixture); `tools/suart_pki.py` is a development stand-in.
+
+## 7. Implementation
+
+Library (this directory, plain C11 + PSA):
+
+| File | What |
+|---|---|
+| `suart_cert.{h,c}` | Cert encode/decode, chain verification, SEC1 point (de)compression (own P-256 square root: neither PSA nor the ATECC608 take compressed points) |
+| `suart_commission.{h,c}` | Fragmentation/reassembly, transcript, HKDF, and both state machines: `suart_comm_master_begin/handle/resend/abort`, `suart_comm_slave_init/poll/handle` (button and `T_max` via callbacks; `poll` returns the LED state) |
+| `suart_crypto_psa.{h,c}` | Software backend (`suart_comm_ops_t`): ephemeral ECDH, identity sign, verify on PSA |
+| `uart_simple.{h,c}` | `uart_simple_comm_frame_build/parse`, `uart_simple_commit_build/check`, `uart_simple_master_reset_seq` |
+| `commission_example.c` | Scenario test (`make test`): happy path, bad and wrong-role chains, blocked device and sub-CA serials, tampered `Sig_S`/`Sig_M`, relayed `addr`/`epoch`, early release, `T_max`, every lost message, COMMIT vs ACK separation, then a uart_simple cycle under the new key |
+| `tools/suart_pki.py` | Development PKI (all keys as files) and the C fixture |
+| `tools/suart_slave.py` | TEST slave on a PC serial port: commissioning and uart_simple READ/CMD/ACK, written from this spec (Python `cryptography`), not from the C code |
+
+The crypto backend (`suart_comm_ops_t`) is the only part that knows where
+keys live: ECDH and the identity signature go through it, everything else
+is PSA (SHA-256, HKDF-SHA256, AES-CCM, random).
+
+claudius master (`apps/claudius/src/secure_uart/`, `CONFIG_SECURE_UART`,
+on in debug builds):
+
+- **ATECC608 backend** (`suart_atecc.c`): identity `Sign` with the key in
+  `CONFIG_SECURE_UART_IDENTITY_SLOT` (default 0, the device key);
+  ephemeral `GenKey` into TempKey and `ECDH` with TempKey (cleartext output
+  is allowed by the provisioned ChipOptions), TempKey overwritten with a
+  Nonce afterwards; EPOCH on counter `CONFIG_SECURE_UART_EPOCH_COUNTER`
+  (default 1; 0 is EEPROM authentication's). Verification is software PSA,
+  since the chip's `Verify` would load its message into TempKey.
+- **Identity** (`suart_store.c`): a block in `otp_partition` at
+  `CONFIG_SECURE_UART_OTP_OFFSET` (0x8000): header `"FSUC"`, version,
+  length, crc32, then the root CA key (64 B, X|Y) and the master's chain
+  (212 B). `scripts/otp_blob.py suart` builds it. At boot the chain must
+  verify against that root and be for the backend's identity key, or
+  commissioning stays off. Without the chip (native_sim), the TEST fixture
+  (`CONFIG_SECURE_UART_DEV_FIXTURE`) stands in.
+- **Link** (`suart_link_siox.c`, `CONFIG_SECURE_UART_LINK_SIOX`): frames
+  on the SIOX UART through raw access in `siox_low.c`
+  (`siox_raw_acquire/release/send/read`): the SIOX bus lock is held from
+  the first HELLO to the end of the exchange; every byte sent is checked
+  against its bus echo as SIOX does; received bytes are split into frames
+  with `uart_simple_frame_len()`. On the H747 Discovery the SIOX UART is a
+  USB CDC ACM port, so `tools/suart_slave.py` on the PC can be the slave.
+- **Damper/alarm points** (`CONFIG_SECURE_UART_DAP`, midismoke's
+  `handle_dapdef()`): a group 0 DAPDEF module whose station address has a
+  key gets one READ/CMD/ACK per scan (`suart_master_rmw_fn()`) instead of
+  the SIOX status read and 0x2C write. STATUS mirrors the SIOX status
+  (0x20 as 2 bytes LE; SC3: 0x1F and 0x20, 4 bytes); CMD is the 0x2C
+  command word (2 bytes LE), empty in a scan that writes no command (over
+  64 modules, Modbus in control). The command is computed from the
+  provisional status (`dap_command()`, with the module's own alarm-point
+  fire taken from it), and the status is applied to the system only once
+  the ACK confirms it; otherwise the module is silent (a silent alarm
+  point is fire, as on SIOX). A slave that answers READ but refuses the
+  CMD gets an ANNOUNCE, then an epoch bump (§4.6 of `uart_simple.md`, at
+  most every `CONFIG_SECURE_UART_BUMP_MIN_S`).
+- **State**: per-slave key records (serial, epoch, key) in the kv store,
+  RAM without one; the serial block list (device or sub-CA serials) in the
+  kv store; the uart_simple SEQ table in backup SRAM; a commissioning
+  goes into the flash log.
+- **Shell**: `suart status | commission <addr> [sim] | rmw <addr> [cmd]
+  [sim] | key list|del | block add|del|list`: over the SIOX UART, or with
+  `sim` the in-process slave (`CONFIG_SECURE_UART_SIM_SLAVE`; fixture keys,
+  trusts the fixture root: on a unit with an ATECC608, program an otp block
+  from the same dev PKI), plus `suart sim button <0|1> | rmw [cmd]`.
+- **Worker thread**: `commission` and `rmw` run on their own stack
+  (`CONFIG_SECURE_UART_STACK_SIZE`, 8 KB): software P-256 overflows the
+  shell's.
+- **Tests**: `apps/claudius/tests/secure_uart` (native_sim ztest, part of
+  `./build.sh test`).
+
+Trying it on a unit with the dev PKI:
+
+```
+tools/suart_pki.py issue tools/dev_pki --role master --serial 4d000000000000aa \
+    --pub <64-byte slot 0 public key, hex> -o master_chain.bin
+apps/claudius/scripts/otp_blob.py suart tools/dev_pki/root_pub.bin master_chain.bin suart.bin
+STM32_Programmer_CLI -c port=SWD -w suart.bin 0x081E8000 --skipErase
+```
+
+then `suart status` and `suart commission 5` in a debug build.
+
+On the H747 Discovery (no ATECC608: TEST fixture identity, nothing to
+program), with the board's USB OTG port connected to the PC:
+
+```
+tools/suart_slave.py /dev/ttyACM<n>      # the board's "SIOX" CDC ACM port
+```
+
+then in the board's shell `suart commission 5`, `suart rmw 5 0x42`. On
+native_sim, give it the pty the app prints for siox_uart (the bus echo is
+emulated there).

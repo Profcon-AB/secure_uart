@@ -1,0 +1,3 @@
+TEST ONLY: development PKI for secure_uart commissioning (tools/suart_pki.py).
+These private keys are public by being in the repository: never program
+root_pub.bin from here into a production unit.

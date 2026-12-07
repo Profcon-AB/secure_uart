@@ -44,11 +44,19 @@
  * A slave more than LOOKAHEAD epochs behind needs an ANNOUNCE: a READ with
  * body EPOCH | SEQ, authenticated with a tag. It is accepted only if EPOCH
  * is greater than the slave's stored epoch, and is answered with STATUS.
+ *
+ * REQUEST (the SIOX enquiry, parameter reads and writes): a READ-type
+ * frame with body EPOCH | SEQ | OP | encrypted ARGS and a tag, taking a
+ * fresh SEQ like a CMD and accepted under the same rules. The REPLY is an
+ * ACK-type frame with encrypted data (at most UART_SIMPLE_MAX_BODY bytes)
+ * under its own nonce TYPE at the REQUEST's (EPOCH, SEQ).
  * ---------------------------------------------------------------------------
  *
  *   CMD AAD      = ADDR | CTRL | len(s) | s
  *   ACK AAD      = ADDR | CTRL | len(s) | s | len(c) | c
  *   ANNOUNCE AAD = ADDR | CTRL | EPOCH | SEQ   (no ciphertext, tag only)
+ *   REQUEST AAD  = ADDR | CTRL | EPOCH | SEQ | OP      (ARGS encrypted)
+ *   REPLY AAD    = ADDR | CTRL | OP
  *
  * Status is NOT confidential (plaintext on the bus). Commands and ACK
  * results are encrypted.
@@ -65,8 +73,49 @@
 #define UART_SIMPLE_SEQ_WINDOW      8     /* tolerated lost CMD frames */
 #define UART_SIMPLE_EPOCH_LOOKAHEAD 2     /* epochs a slave follows silently */
 #define UART_SIMPLE_ANNOUNCE_BODY   8     /* EPOCH (4) | SEQ (4) */
+#define UART_SIMPLE_REQUEST_HDR     9     /* EPOCH (4) | SEQ (4) | OP (1) */
+#define UART_SIMPLE_MAX_REQ_ARGS    (UART_SIMPLE_MAX_BODY - UART_SIMPLE_REQUEST_HDR)
+
+/*
+ * REQUEST OPs (uart_simple.md §4.8). The library only carries OP, ARGS and
+ * the reply data; what they mean is the slave application's. Values and
+ * parameter numbers are little-endian.
+ *
+ *   OP                  ARGS                       REPLY
+ *   ENQUIRY             -                          identification text
+ *   ENQUIRY_EXT         -                          3 NUL separated lines
+ *   RAM_READ            PARAM (2) | COUNT (1)      RESULT | COUNT x VALUE (2)
+ *   EEPROM_READ         PARAM (2) | COUNT (1)      RESULT | COUNT x VALUE (2)
+ *   RAM_WRITE           PARAM (2) | VALUE (2)      RESULT
+ *   EEPROM_WRITE        PARAM (2) | VALUE (2)      RESULT
+ *
+ * EEPROM_WRITE writes the EEPROM parameter and its RAM copy, as a SIOX
+ * memory write does. Values only with RESULT UART_SIMPLE_REQ_OK. An OP the slave doesn't know
+ * gets RESULT UART_SIMPLE_REQ_UNSUPPORTED. Text is cut to
+ * UART_SIMPLE_MAX_BODY bytes; COUNT is 1..UART_SIMPLE_MAX_READ_COUNT.
+ */
+#define UART_SIMPLE_OP_ENQUIRY      0
+#define UART_SIMPLE_OP_ENQUIRY_EXT  1
+#define UART_SIMPLE_OP_RAM_READ     2
+#define UART_SIMPLE_OP_EEPROM_READ  3
+#define UART_SIMPLE_OP_RAM_WRITE    4
+#define UART_SIMPLE_OP_EEPROM_WRITE 5
+
+#define UART_SIMPLE_REQ_OK          0
+#define UART_SIMPLE_REQ_REFUSED     1     /* no such parameter, or not writable */
+#define UART_SIMPLE_REQ_UNSUPPORTED 2     /* unknown OP or bad ARGS */
+
+#define UART_SIMPLE_MAX_READ_COUNT  ((UART_SIMPLE_MAX_BODY - 1) / 2)   /* 31 */
 
 #define UART_SIMPLE_HDR_SIZE        3     /* SOF, ADDR, CTRL */
+
+/* Commissioning (commissioning.md): TYPE 0 frames to this address, never a
+ * slave's own; COMMIT_ACK/COMMIT_CONFIRM get their own nonce TYPEs. */
+#define UART_SIMPLE_ADDR_BROADCAST       0xFF
+#define UART_SIMPLE_COMM_MIN_BODY        3     /* MSG_TYPE, FRAG_IDX, FRAG_TOTAL */
+#define UART_SIMPLE_NONCE_COMMIT_ACK     5
+#define UART_SIMPLE_NONCE_COMMIT_CONFIRM 6
+#define UART_SIMPLE_COMMIT_FRAME         (UART_SIMPLE_HDR_SIZE + UART_SIMPLE_TAG_SIZE)
 #define UART_SIMPLE_MAX_FRAME       (UART_SIMPLE_HDR_SIZE + UART_SIMPLE_MAX_BODY + \
                                      UART_SIMPLE_TAG_SIZE + UART_SIMPLE_CRC_SIZE)
 
@@ -101,9 +150,33 @@ typedef enum {
     UART_SIMPLE_ERR_CRYPTO
 } uart_simple_status_t;
 
+/*
+ * Crypto: PSA Crypto API (AES-128-CCM, 4-byte tag). The application must
+ * have called psa_crypto_init() before any of these.
+ */
+
+/* Wipe secrets (not optimised away). */
+void uart_simple_zeroize(void *p, size_t n);
+
 /* Quick dispatch helpers (no checks beyond the header). */
 int uart_simple_frame_type(const uint8_t *frame, size_t len);   /* -1 if bad */
 int uart_simple_frame_addr(const uint8_t *frame, size_t len);   /* -1 if bad */
+
+/*
+ * Whole frame length from its first UART_SIMPLE_HDR_SIZE bytes (SOF, ADDR,
+ * CTRL), for splitting a byte stream into frames; -1 if hdr[0] is not SOF.
+ * Says nothing about whether the frame is valid.
+ */
+int uart_simple_frame_len(const uint8_t hdr[UART_SIMPLE_HDR_SIZE]);
+
+/*
+ * 1 if the frame is shaped like a REQUEST (a READ-type frame to a slave
+ * with at least UART_SIMPLE_REQUEST_HDR body bytes), for a slave's dispatch
+ * between uart_simple_slave_handle_read() and
+ * uart_simple_slave_handle_request(). Says nothing about whether it is
+ * genuine.
+ */
+int uart_simple_frame_is_request(const uint8_t *frame, size_t len);
 
 /* ---- Master: epoch + persistent SEQ table ---------------------------- */
 
@@ -167,6 +240,12 @@ typedef struct {
     uint32_t cmd_epoch;
     uint32_t cmd_seq;
     uint8_t  cmd_pending;
+
+    /* Outstanding REQUEST, needed to verify its reply */
+    uint32_t req_epoch;
+    uint32_t req_seq;
+    uint8_t  req_op;
+    uint8_t  req_pending;
 } uart_simple_master_t;
 
 void uart_simple_master_init(uart_simple_master_t *m, const uint8_t *key,
@@ -207,6 +286,26 @@ uart_simple_status_t uart_simple_master_handle_ack(
     uart_simple_master_t *m, const uint8_t *frame, size_t len,
     uart_simple_result_t *result);
 
+/*
+ * Build a REQUEST: op (UART_SIMPLE_OP_*) with up to
+ * UART_SIMPLE_MAX_REQ_ARGS bytes of args, sent encrypted. Consumes one
+ * SEQ. Needs no READ before it and leaves a READ/CMD cycle's state alone.
+ */
+uart_simple_status_t uart_simple_master_build_request(
+    uart_simple_master_t *m, uint8_t op, const uint8_t *args, size_t args_len,
+    uint8_t *dst, size_t *dst_len);
+
+/*
+ * Verify the REPLY to the last REQUEST. On UART_SIMPLE_OK, data holds
+ * *data_len bytes (at most UART_SIMPLE_MAX_BODY; *data_len is the buffer's
+ * size on input) from the slave, authenticated. A reply that fails
+ * (UART_SIMPLE_ERR_AUTH, e.g. forged) leaves the REQUEST outstanding, so
+ * the genuine one can still come.
+ */
+uart_simple_status_t uart_simple_master_handle_reply(
+    uart_simple_master_t *m, const uint8_t *frame, size_t len,
+    uint8_t *data, size_t *data_len);
+
 /* ---- Slave ----------------------------------------------------------- */
 
 /* Store the epoch in non-volatile memory. Must be durable on return. */
@@ -237,6 +336,12 @@ typedef struct {
     uint32_t cmd_epoch;
     uint32_t cmd_seq;
     uint8_t  ack_pending;
+
+    /* Accepted REQUEST awaiting its reply */
+    uint32_t req_epoch;
+    uint32_t req_seq;
+    uint8_t  req_op;
+    uint8_t  req_pending;
 } uart_simple_slave_t;
 
 /*
@@ -277,5 +382,57 @@ uart_simple_status_t uart_simple_slave_handle_cmd(
 uart_simple_status_t uart_simple_slave_build_ack(
     uart_simple_slave_t *s, uart_simple_result_t result,
     uint8_t *dst, size_t *dst_len);
+
+/*
+ * Handle a REQUEST addressed to us (uart_simple_frame_is_request()).
+ * Accepted under the CMD rules: (E, last_seq+1 .. +W) if the SEQ state is
+ * valid, or (E+k, 1 .. W) for k = 1..LOOKAHEAD, entering (and persisting) a
+ * new epoch. It consumes its SEQ like a CMD, so it can't be replayed.
+ *   UART_SIMPLE_OK  *op and args (*args_len bytes; at least
+ *                   UART_SIMPLE_MAX_REQ_ARGS room) say what is asked: do it,
+ *                   then call uart_simple_slave_build_reply().
+ *   anything else   drop silently, send nothing.
+ */
+uart_simple_status_t uart_simple_slave_handle_request(
+    uart_simple_slave_t *s, const uint8_t *frame, size_t len,
+    uint8_t *op, uint8_t *args, size_t *args_len);
+
+/*
+ * Build the REPLY to the REQUEST just handled (exactly once per REQUEST):
+ * data is cut to UART_SIMPLE_MAX_BODY bytes.
+ */
+uart_simple_status_t uart_simple_slave_build_reply(
+    uart_simple_slave_t *s, const uint8_t *data, size_t data_len,
+    uint8_t *dst, size_t *dst_len);
+
+/* ---- Commissioning support (commissioning.md) -------------------------- */
+
+/*
+ * Commissioning frame: SOF | 0xFF | CTRL(TYPE 0, LEN) | body | CRC-16, body
+ * of UART_SIMPLE_COMM_MIN_BODY..UART_SIMPLE_MAX_BODY bytes. No unicast READ
+ * or ANNOUNCE ever goes to 0xFF, so these never reach the normal handlers.
+ */
+uart_simple_status_t uart_simple_comm_frame_build(
+    const uint8_t *body, size_t body_len, uint8_t *dst, size_t *dst_len);
+
+/* Check a commissioning frame; *body points into frame. */
+uart_simple_status_t uart_simple_comm_frame_parse(
+    const uint8_t *frame, size_t len, const uint8_t **body, size_t *body_len);
+
+/*
+ * COMMIT_ACK (confirm = 0, slave -> master, SEQ 0) and COMMIT_CONFIRM
+ * (confirm = 1, master -> slave, SEQ 1): SOF | addr | CTRL(ACK, 0) | TAG
+ * under the new key, nonce TYPE 5 / 6, AAD = ADDR | CTRL.
+ */
+uart_simple_status_t uart_simple_commit_build(
+    const uint8_t key[UART_SIMPLE_KEY_SIZE], uint8_t addr, uint32_t epoch,
+    int confirm, uint8_t *dst, size_t *dst_len);
+
+uart_simple_status_t uart_simple_commit_check(
+    const uint8_t key[UART_SIMPLE_KEY_SIZE], uint8_t addr, uint32_t epoch,
+    int confirm, const uint8_t *frame, size_t len);
+
+/* A slave got a new key (§4.7): restart its SEQ slot at 0. */
+void uart_simple_master_reset_seq(uart_simple_epoch_t *e, uint32_t slot);
 
 #endif
